@@ -300,11 +300,18 @@
       Start Processing
     </button>
 
+    <button id="downloadCsvBtn" class="action-button" style="background: #28a745; display: none;">Download Results as CSV</button>
+
+    <button id="downloadSampleBtn" class="action-button" style="background: #6c757d; margin-top: -10px;">Download Sample CSV</button>
+
     <div class="status-section">
       <div id="status"></div>
       <div id="progress"></div>
+      <progress id="progressBar" value="0" max="100" style="width: 100%; height: 8px; margin-top: 5px; display: none;"></progress>
       <div id="errors"></div>
     </div>
+    
+    <div id="resultsPreview" style="margin-top: 15px; max-height: 200px; overflow-y: auto;"></div>
   </div>
   <script src="popup.js"></script>
 </body>

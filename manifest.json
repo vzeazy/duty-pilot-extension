@@ -5,7 +5,8 @@
   "description": "Automates fetching HS codes and duty rates from the Zonos dashboard.",
   "permissions": [
     "cookies",
-    "downloads"
+    "downloads",
+    "storage"
   ],
   "host_permissions": [
     "*://dashboard.zonos.com/*"
