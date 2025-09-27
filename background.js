@@ -64,8 +64,14 @@ async function runZonosAutomation(csvData, destinationCountry) {
 
   function downloadJson(data, filename) {
     const jsonStr = JSON.stringify(data, null, 2);
-    const dataUrl = `data: application / json; charset = utf - 8, ${encodeURIComponent(jsonStr)} `;
-    chrome.downloads.download({ url: dataUrl, filename: filename });
+    // Ensure proper MIME type and file extension
+    let safeName = filename || 'DutyPilot_Results.json';
+    if (!/\.json$/i.test(safeName)) {
+      safeName = safeName.replace(/\.[^./\\]+$/, '');
+      safeName += '.json';
+    }
+    const dataUrl = 'data:application/json;charset=utf-8,' + encodeURIComponent(jsonStr);
+    chrome.downloads.download({ url: dataUrl, filename: safeName });
   }
 
   function convertJsonToCsv(jsonData) {
