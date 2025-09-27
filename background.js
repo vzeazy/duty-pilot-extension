@@ -10,6 +10,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 });
 
 async function runZonosAutomation(csvData, destinationCountry) {
+  const cache = new Map();
   // --- SCRIPT CONFIGURATION ---
   const ZONOS_HEADERS = { "accept": "*/*", "content-type": "application/json" };
   const API_URL = "https://dashboard.zonos.com/api/graphql/internal/";
@@ -18,52 +19,46 @@ async function runZonosAutomation(csvData, destinationCountry) {
 
   // --- HELPER FUNCTIONS ---
 
-  // ★★★ REFACTORED CSV PARSER - Simpler and More Reliable ★★★
+  // ★★★ REFACTORED CSV PARSER - Greedy version that captures all columns ★★★
   function parseCsv(text) {
     if (!text || !text.trim()) return [];
     const lines = text.trim().split(/\r?\n/).filter(line => line.trim());
-    if (lines.length < 2) {
-      throw new Error("CSV data must have a header row and at least one data row.");
-    }
+    if (lines.length < 2) throw new Error("CSV must have a header and at least one data row.");
 
-    const headerLine = lines.shift();
-    // Clean up headers: lowercase, trim, replace spaces/special chars with underscores.
-    const headers = headerLine.split(',').map(h => h.trim().toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, ''));
-
-    // Map the cleaned headers to our canonical keys.
-    const headerMap = {};
-    const synonyms = {
-      description_for_zonos: ['description', 'product_description'],
-      country_of_origin: ['origin', 'country'],
-      item_value_usd: ['value', 'price', 'declared_value'],
-      ship_to_country: ['ship_to', 'destination', 'destination_country']
-    };
-
-    headers.forEach((header, index) => {
-      if (header === 'description_for_zonos' || synonyms.description_for_zonos.includes(header)) {
-        headerMap.description_for_zonos = index;
-      } else if (header === 'country_of_origin' || synonyms.country_of_origin.includes(header)) {
-        headerMap.country_of_origin = index;
-      } else if (header === 'item_value_usd' || synonyms.item_value_usd.includes(header)) {
-        headerMap.item_value_usd = index;
-      } else if (header === 'ship_to_country' || synonyms.ship_to_country.includes(header)) {
-        headerMap.ship_to_country = index;
-      }
-    });
-
-    if (headerMap.description_for_zonos === undefined || headerMap.country_of_origin === undefined || headerMap.item_value_usd === undefined) {
-      throw new Error("CSV headers must include columns for description, country_of_origin, and item_value_usd.");
+    const headers = lines.shift().split(',').map(h => h.trim());
+    const requiredHeaders = ['description_for_zonos', 'country_of_origin', 'item_value_usd'];
+    
+    // Check if at least the required headers are present (using synonyms)
+    const lowerCaseHeaders = headers.map(h => h.toLowerCase().replace(/\s+/g, '_'));
+    const hasDesc = lowerCaseHeaders.some(h => ['description_for_zonos', 'description'].includes(h));
+    const hasOrigin = lowerCaseHeaders.some(h => ['country_of_origin', 'origin', 'country'].includes(h));
+    const hasValue = lowerCaseHeaders.some(h => ['item_value_usd', 'value', 'price', 'declared_value'].includes(h));
+    
+    if (!hasDesc || !hasOrigin || !hasValue) {
+      throw new Error("CSV is missing one of the required headers: description_for_zonos, country_of_origin, item_value_usd");
     }
 
     return lines.map(line => {
-      // Basic CSV value extraction that handles quotes
       const values = (line.match(/(".*?"|[^",]+)(?=\s*,|\s*$)/g) || []).map(v => v.replace(/^"|"$/g, '').trim());
-      return {
-        description_for_zonos: values[headerMap.description_for_zonos] || '',
-        country_of_origin: values[headerMap.country_of_origin] || '',
-        item_value_usd: values[headerMap.item_value_usd] || '',
-        ship_to_country: values[headerMap.ship_to_country] || '',
-      };
+      const rowObject = {};
+      headers.forEach((header, index) => {
+        // Use a cleaned-up header as the key
+        const key = header.toLowerCase().replace(/\s+/g, '_');
+        rowObject[key] = values[index] || '';
+        
+        // Also map synonyms to canonical keys for backward compatibility
+        const lowerKey = key.toLowerCase();
+        if (lowerKey === 'description' && !rowObject['description_for_zonos']) {
+          rowObject['description_for_zonos'] = values[index] || '';
+        } else if (['origin', 'country'].includes(lowerKey) && !rowObject['country_of_origin']) {
+          rowObject['country_of_origin'] = values[index] || '';
+        } else if (['value', 'price', 'declared_value'].includes(lowerKey) && !rowObject['item_value_usd']) {
+          rowObject['item_value_usd'] = values[index] || '';
+        } else if (['ship_to', 'destination', 'destination_country'].includes(lowerKey) && !rowObject['ship_to_country']) {
+          rowObject['ship_to_country'] = values[index] || '';
+        }
+      });
+      return rowObject;
     });
   }
 
@@ -77,49 +72,49 @@ async function runZonosAutomation(csvData, destinationCountry) {
     if (!jsonData || !jsonData.entries || jsonData.entries.length === 0) return "";
 
     const entries = jsonData.entries;
+    const fixedHeaders = ['hs_code', 'zonos_customs_description', 'confidence_score', 'error'];
+    const passThroughHeaders = new Set();
     const rateKeys = new Set();
-    
-    // First pass: collect all unique rate keys (e.g., general_rate, section_301_duties)
+
+    // First pass: discover all original and new columns
     entries.forEach(entry => {
-      if (entry.commercial && entry.commercial.rates) {
-        Object.keys(entry.commercial.rates).forEach(key => rateKeys.add(`commercial_${key}`));
-      }
-      if (entry.postal && entry.postal.rates) {
-        Object.keys(entry.postal.rates).forEach(key => rateKeys.add(`postal_${key}`));
-      }
+      Object.keys(entry).forEach(key => {
+        if (!fixedHeaders.includes(key) && key !== 'commercial' && key !== 'postal') {
+          passThroughHeaders.add(key);
+        }
+      });
+      if (entry.commercial?.rates) Object.keys(entry.commercial.rates).forEach(k => rateKeys.add(`commercial_${k}`));
+      if (entry.postal?.rates) Object.keys(entry.postal.rates).forEach(k => rateKeys.add(`postal_${k}`));
     });
 
-    const sortedRateKeys = Array.from(rateKeys).sort();
-    const headers = [
-      "input_description", "origin_country", "hs_code", "zonos_description", "confidence_score", "error_message",
-      ...sortedRateKeys
-    ];
+    const sortedPassThrough = Array.from(passThroughHeaders).sort();
+    const sortedRates = Array.from(rateKeys).sort();
 
-    // Function to safely wrap values in quotes if they contain commas
-    const escapeCsvCell = (cell) => {
-      const cellStr = String(cell === null || cell === undefined ? '' : cell);
-      return `"${cellStr.replace(/"/g, '""')}"`;
-    };
-
+    // Assemble the final header order
+    const headers = [...sortedPassThrough, ...fixedHeaders, ...sortedRates];
+    
+    const escapeCsvCell = (cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`;
     const headerRow = headers.join(',');
+
     const dataRows = entries.map(entry => {
-      const row = {
-        input_description: entry.description,
-        origin_country: entry.origin,
-        hs_code: entry.hs_code || '',
-        zonos_description: entry.zonos_customs_description || '',
-        confidence_score: entry.confidence_score || '',
-        error_message: entry.error || ''
-      };
+      const rowMap = new Map();
+      // Populate map with all data for this row
+      headers.forEach(header => rowMap.set(header, '')); // Default to blank
 
-      // Populate the dynamic rate columns
-      sortedRateKeys.forEach(key => {
-        const [type, ...rateNameParts] = key.split('_'); // e.g., 'commercial', 'general', 'rate'
-        const rateName = rateNameParts.join('_');
-        row[key] = entry[type]?.rates?.[rateName] || 0;
+      Object.entries(entry).forEach(([key, value]) => {
+        if (passThroughHeaders.has(key) || fixedHeaders.includes(key)) {
+          rowMap.set(key, value);
+        }
       });
-
-      return headers.map(header => escapeCsvCell(row[header])).join(',');
+      
+      if (entry.commercial?.rates) {
+        Object.entries(entry.commercial.rates).forEach(([k, v]) => rowMap.set(`commercial_${k}`, v));
+      }
+      if (entry.postal?.rates) {
+        Object.entries(entry.postal.rates).forEach(([k, v]) => rowMap.set(`postal_${k}`, v));
+      }
+      
+      return headers.map(header => escapeCsvCell(rowMap.get(header))).join(',');
     });
 
     return [headerRow, ...dataRows].join('\n');
@@ -207,34 +202,65 @@ async function runZonosAutomation(csvData, destinationCountry) {
     // The check for missing data is now more direct
     if (!description_for_zonos || !country_of_origin || !item_value_usd) {
       const errorMessage = `Skipped row due to missing essential data.`;
-      finalEntries.push({ description: description_for_zonos || 'N/A', origin: country_of_origin || 'N/A', error: errorMessage });
+      finalEntries.push({ ...product, error: errorMessage });
       chrome.runtime.sendMessage({ action: 'logError', message: errorMessage });
       continue;
     }
     try {
-      chrome.runtime.sendMessage({
-        action: 'updateProgress',
-        current: finalEntries.length + 1,
-        total: products.length
-      });
-
       // Determine the destination for this specific row.
       const rowDestination = (ship_to_country || DESTINATION_COUNTRY).toUpperCase();
+      const cacheKey = `${description_for_zonos}|${country_of_origin}|${rowDestination}`;
 
-      const { hsCode, confidenceScore, zonosDescription } = await getClassificationDetails(description_for_zonos, rowDestination);
-      const commercialResponse = await getDutyRates(hsCode, country_of_origin, item_value_usd, 'calculateClassifyDuties', rowDestination);
-      const commercialRates = parseDutyRates(commercialResponse, item_value_usd);
-      const postalResponse = await getDutyRates(hsCode, country_of_origin, item_value_usd, 'calculateClassifyPostalDuties', rowDestination);
-      const postalRates = parseDutyRates(postalResponse, item_value_usd);
+      let resultData;
 
+      if (cache.has(cacheKey)) {
+        // CACHE HIT: Reuse the previous result
+        console.log(`CACHE HIT for key: "${cacheKey}"`);
+        resultData = cache.get(cacheKey);
+        // We still need to send a progress update
+        const progress = `Processing item ${finalEntries.length + 1} of ${products.length}... (Cached)`;
+        chrome.runtime.sendMessage({ action: 'updateProgress', current: finalEntries.length + 1, total: products.length });
+
+      } else {
+        // CACHE MISS: Do the API calls
+        console.log(`CACHE MISS for key: "${cacheKey}". Fetching from API...`);
+        chrome.runtime.sendMessage({
+          action: 'updateProgress',
+          current: finalEntries.length + 1,
+          total: products.length
+        });
+
+        const { hsCode, confidenceScore, zonosDescription } = await getClassificationDetails(description_for_zonos, rowDestination);
+        const commercialResponse = await getDutyRates(hsCode, country_of_origin, item_value_usd, 'calculateClassifyDuties', rowDestination);
+        const commercialRates = parseDutyRates(commercialResponse, item_value_usd);
+        const postalResponse = await getDutyRates(hsCode, country_of_origin, item_value_usd, 'calculateClassifyPostalDuties', rowDestination);
+        const postalRates = parseDutyRates(postalResponse, item_value_usd);
+        
+        resultData = {
+          hs_code: hsCode,
+          zonos_customs_description: zonosDescription,
+          confidence_score: confidenceScore,
+          postal: { rates: postalRates },
+          commercial: { rates: commercialRates }
+        };
+        
+        // Save the new result to the cache for next time
+        cache.set(cacheKey, resultData);
+      }
+      
+      // This line combines the original product data (like SKU) with the new data from Zonos.
       finalEntries.push({
-        description: description_for_zonos, origin: country_of_origin, hs_code: hsCode,
-        zonos_customs_description: zonosDescription, confidence_score: confidenceScore,
-        postal: { rates: postalRates }, commercial: { rates: commercialRates }
+        ...product, // This carries over all original columns
+        ...resultData // This adds the hs_code, rates, etc.
       });
+
     } catch (error) {
       const errorMessage = `Failed on "${description_for_zonos}|${country_of_origin}": ${error.message} `;
-      finalEntries.push({ description: description_for_zonos || 'N/A', origin: country_of_origin || 'N/A', error: error.message });
+      // Inside the 'catch' block, also carry over the original data.
+      finalEntries.push({
+        ...product,
+        error: error.message
+      });
       console.error(`❌ ${errorMessage} `);
       chrome.runtime.sendMessage({ action: 'logError', message: errorMessage });
     }
