@@ -34,6 +34,25 @@ async function discoverZonosHeaders() {
     if (credMeta) headers['credentialtoken'] = credMeta;
   } catch {}
 
+  // Heuristic scan of localStorage for org id and credential token
+  try {
+    const orgRegex = /organization_[a-z0-9]+/i;
+    const credRegex = /credential_live[\w\-]+/i; // matches credential_live_...
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      const v = localStorage.getItem(k) || '';
+      if (!headers['x-organization-id']) {
+        const m = (k && k.match(orgRegex)) || v.match(orgRegex);
+        if (m) headers['x-organization-id'] = m[0];
+      }
+      if (!headers['credentialtoken']) {
+        const m2 = (k && k.match(credRegex)) || v.match(credRegex);
+        if (m2) headers['credentialtoken'] = m2[0];
+      }
+      if (headers['x-organization-id'] && headers['credentialtoken']) break;
+    }
+  } catch {}
+
   // Merge optional user-provided overrides from storage
   try {
     const extra = await new Promise((resolve) => {
@@ -47,12 +66,30 @@ async function discoverZonosHeaders() {
     if (extra?.zonosCredentialToken) headers['credentialtoken'] = extra.zonosCredentialToken;
   } catch {}
 
+  // If we found only one of the two auth headers, drop both to prefer cookie-based auth
+  const hasOrg = !!headers['x-organization-id'];
+  const hasCred = !!headers['credentialtoken'];
+  if (!(hasOrg && hasCred)) {
+    delete headers['x-organization-id'];
+    delete headers['credentialtoken'];
+  }
+
   return headers;
 }
 
 async function zonosFetch(endpoint, body, attempt) {
   const base = 'https://dashboard.zonos.com/api/graphql/internal/';
   const headers = await discoverZonosHeaders();
+  try {
+    const dbg = {
+      authMode: headers['x-organization-id'] && headers['credentialtoken'] ? 'headers' : 'cookies',
+      hasOrg: !!headers['x-organization-id'],
+      hasCred: !!headers['credentialtoken'],
+      endpoint,
+      attempt,
+    };
+    console.debug('[DutyPilot][Zonos] Using page-context fetch', dbg);
+  } catch {}
 
   const response = await fetch(base + endpoint, {
     method: 'POST',

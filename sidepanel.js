@@ -45,6 +45,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const zonosOrgIdInput = document.getElementById('zonosOrgId');
   const zonosCredentialTokenInput = document.getElementById('zonosCredentialToken');
   const zonosSaveStatus = document.getElementById('zonosSaveStatus');
+  const zonosHeadersHint = document.getElementById('zonosHeadersHint');
 
   let activeSource = 'zonos';
   let activeTabId = null;
@@ -142,6 +143,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (zonosOrgIdInput && result.zonosOrgId) zonosOrgIdInput.value = result.zonosOrgId;
     if (zonosCredentialTokenInput && result.zonosCredentialToken) zonosCredentialTokenInput.value = result.zonosCredentialToken;
+    maybeShowZonosHint();
   });
 
   // Save data whenever the user types in the textarea
@@ -159,11 +161,21 @@ document.addEventListener('DOMContentLoaded', () => {
         zonosSaveStatus.textContent = 'Saved.';
         setTimeout(() => (zonosSaveStatus.style.display = 'none'), 1500);
       }
+      maybeShowZonosHint();
     });
   }
 
   zonosOrgIdInput?.addEventListener('change', saveZonosHeaders);
   zonosCredentialTokenInput?.addEventListener('change', saveZonosHeaders);
+
+  function maybeShowZonosHint() {
+    const onZonos = (startButton.dataset.source || activeSource) === 'zonos';
+    const hasOrg = !!(zonosOrgIdInput?.value?.trim());
+    const hasCred = !!(zonosCredentialTokenInput?.value?.trim());
+    if (zonosHeadersHint) {
+      zonosHeadersHint.style.display = onZonos && !(hasOrg && hasCred) ? 'block' : 'none';
+    }
+  }
 
   startButton.addEventListener('click', () => {
     const csvData = csvDataText.value;

@@ -35,15 +35,6 @@
         "content-scripts/stallion-content.js"
       ],
       "run_at": "document_idle"
-    },
-    {
-      "matches": [
-        "https://dashboard.zonos.com/*"
-      ],
-      "js": [
-        "content-scripts/zonos-content.js"
-      ],
-      "run_at": "document_idle"
     }
   ],
   "icons": {

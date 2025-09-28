@@ -12,17 +12,12 @@ const JITTER_MS = 500;
 
 let lastSuccessfulResult = null;
 let isProcessingCancelled = false;
-let lastActiveZonosTabId = null;
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'startProcessing') {
     isProcessingCancelled = false; // Reset cancel flag
     const source = request.source === 'stallion' ? 'stallion' : 'zonos';
     const automationFunction = source === 'stallion' ? runStallionAutomation : runZonosAutomation;
-
-    if (request.source === 'zonos' && typeof request.tabId === 'number') {
-      lastActiveZonosTabId = request.tabId;
-    }
 
     automationFunction(request.data, request.destinationCountry || 'US', request.tabId)
       .then((finalData) => sendResponse({ status: 'success', data: finalData }))
@@ -726,71 +721,9 @@ function sendMessageToTab(tabId, message) {
 }
 
 async function zonosApiWithRetry(endpoint, body, tabId, retries = 3) {
-  let attempt = 1;
-  let lastError = null;
-  const targetTabId = typeof tabId === 'number' ? tabId : lastActiveZonosTabId;
-
-  while (attempt <= retries) {
-    try {
-      let response = null;
-      if (typeof targetTabId === 'number') {
-        // Try content script first
-        response = await sendMessageToTab(targetTabId, {
-          action: 'zonosApiFetch',
-          endpoint,
-          body,
-          attempt,
-        });
-      }
-
-      // If no response (e.g., content script missing), fall back to direct fetch from background
-      if (!response) {
-        return await zonosApiDirectFetch(endpoint, body);
-      }
-
-      if (!response) {
-        const err = new Error('No response from Zonos content script.');
-        err.retryable = false;
-        // Fallback to direct fetch on this condition as well
-        return await zonosApiDirectFetch(endpoint, body);
-      }
-
-      if (!response.ok) {
-        const status = response.status || 0;
-        const statusText = response.statusText || '';
-        const bodyText = response.bodyText || '';
-        const summary = `${endpoint} failed: ${status} ${statusText}`.trim();
-        const details = bodyText ? ` ${bodyText.slice(0, 500)}` : '';
-        const err = new Error(`${summary}${details}`);
-        err.status = status;
-        err.retryable = status === 0 || status === 429 || status >= 500;
-        throw err;
-      }
-
-      const json = response.jsonBody;
-      if (!json) {
-        const err = new Error('Zonos API returned an empty response.');
-        err.retryable = false;
-        throw err;
-      }
-      return json;
-    } catch (e) {
-      lastError = e;
-      // If the error is due to content script not connected, try direct fetch immediately once
-      if (String(e?.message || '').includes('Receiving end does not exist') || String(e?.message || '').includes('No response from Zonos content script')) {
-        try {
-          return await zonosApiDirectFetch(endpoint, body);
-        } catch (fallbackErr) {
-          lastError = fallbackErr;
-        }
-      }
-      if (!e.retryable || attempt === retries) break;
-      await wait(500 * attempt);
-      attempt += 1;
-    }
-  }
-
-  throw lastError || new Error('Zonos API request failed.');
+  // Revert to cookie-based direct fetch to avoid header precedence issues.
+  // Optional headers from storage are still used but only in all-or-nothing mode.
+  return await zonosApiDirectFetch(endpoint, body);
 }
 
 async function getZonosHeadersFromStorage() {
@@ -803,8 +736,12 @@ async function getZonosHeadersFromStorage() {
         resolve({});
       }
     });
-    if (stored?.zonosOrgId) defaults['x-organization-id'] = stored.zonosOrgId;
-    if (stored?.zonosCredentialToken) defaults['credentialtoken'] = stored.zonosCredentialToken;
+    const hasOrg = !!stored?.zonosOrgId;
+    const hasCred = !!stored?.zonosCredentialToken;
+    if (hasOrg && hasCred) {
+      defaults['x-organization-id'] = stored.zonosOrgId;
+      defaults['credentialtoken'] = stored.zonosCredentialToken;
+    }
   } catch {}
   return defaults;
 }
@@ -825,7 +762,10 @@ async function zonosApiDirectFetch(endpoint, body) {
     try { text = await response.text(); } catch {}
     const summary = `${endpoint} failed: ${status} ${statusText}`.trim();
     const details = text ? ` ${text.slice(0, 500)}` : '';
-    throw new Error(`${summary}${details}`);
+    const hint = status === 401 || /401/.test(text)
+      ? ' Hint: Zonos returned 401 (Unauthorized). Open dashboard.zonos.com in this profile and/or set x-organization-id and credentialtoken in Advanced.'
+      : '';
+    throw new Error(`${summary}${details}${hint}`);
   }
 
   try {
