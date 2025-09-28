@@ -1,5 +1,9 @@
 'use strict';
 
+chrome.action.onClicked.addListener((tab) => {
+  chrome.sidePanel.open({ windowId: tab.windowId });
+});
+
 const ZONOS_API_URL = 'https://dashboard.zonos.com/api/graphql/internal/';
 const STALLION_API_URL = 'https://ship.stallionexpress.ca/api/duty-calculator/calculate';
 const STALLION_BASE_URL = 'https://ship.stallionexpress.ca/';
