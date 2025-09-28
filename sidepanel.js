@@ -42,6 +42,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const csvFormatInfo = document.getElementById('csvFormatInfo');
   const siteIndicator = document.getElementById('siteIndicator');
   const cancelButton = document.getElementById('cancelButton');
+  const zonosOrgIdInput = document.getElementById('zonosOrgId');
+  const zonosCredentialTokenInput = document.getElementById('zonosCredentialToken');
+  const zonosSaveStatus = document.getElementById('zonosSaveStatus');
 
   let activeSource = 'zonos';
   let activeTabId = null;
@@ -133,16 +136,34 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Load saved data when the popup opens
-  chrome.storage.local.get(['savedCsvData'], (result) => {
+  chrome.storage.local.get(['savedCsvData', 'zonosOrgId', 'zonosCredentialToken'], (result) => {
     if (result.savedCsvData) {
       csvDataText.value = result.savedCsvData;
     }
+    if (zonosOrgIdInput && result.zonosOrgId) zonosOrgIdInput.value = result.zonosOrgId;
+    if (zonosCredentialTokenInput && result.zonosCredentialToken) zonosCredentialTokenInput.value = result.zonosCredentialToken;
   });
 
   // Save data whenever the user types in the textarea
   csvDataText.addEventListener('input', () => {
     chrome.storage.local.set({ savedCsvData: csvDataText.value });
   });
+
+  // Save Zonos advanced headers
+  function saveZonosHeaders() {
+    const zonosOrgId = zonosOrgIdInput?.value?.trim() || '';
+    const zonosCredentialToken = zonosCredentialTokenInput?.value?.trim() || '';
+    chrome.storage.local.set({ zonosOrgId, zonosCredentialToken }, () => {
+      if (zonosSaveStatus) {
+        zonosSaveStatus.style.display = 'block';
+        zonosSaveStatus.textContent = 'Saved.';
+        setTimeout(() => (zonosSaveStatus.style.display = 'none'), 1500);
+      }
+    });
+  }
+
+  zonosOrgIdInput?.addEventListener('change', saveZonosHeaders);
+  zonosCredentialTokenInput?.addEventListener('change', saveZonosHeaders);
 
   startButton.addEventListener('click', () => {
     const csvData = csvDataText.value;

@@ -12,12 +12,17 @@ const JITTER_MS = 500;
 
 let lastSuccessfulResult = null;
 let isProcessingCancelled = false;
+let lastActiveZonosTabId = null;
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'startProcessing') {
     isProcessingCancelled = false; // Reset cancel flag
     const source = request.source === 'stallion' ? 'stallion' : 'zonos';
     const automationFunction = source === 'stallion' ? runStallionAutomation : runZonosAutomation;
+
+    if (request.source === 'zonos' && typeof request.tabId === 'number') {
+      lastActiveZonosTabId = request.tabId;
+    }
 
     automationFunction(request.data, request.destinationCountry || 'US', request.tabId)
       .then((finalData) => sendResponse({ status: 'success', data: finalData }))
@@ -31,7 +36,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-async function runZonosAutomation(csvData, destinationCountry, _tabId) {
+async function runZonosAutomation(csvData, destinationCountry, tabId) {
   const parsedCsv = parseCsv(csvData);
   const { rows: products, normalizedHeaders } = parsedCsv;
 
@@ -95,10 +100,10 @@ async function runZonosAutomation(csvData, destinationCountry, _tabId) {
           throw new Error('Item value must be a positive number.');
         }
 
-        const { hsCode, confidenceScore, zonosDescription } = await getClassificationDetails(description, rowDestination);
-        const commercialResponse = await getDutyRates(hsCode, originCountry, itemValue, 'calculateClassifyDuties', rowDestination);
+  const { hsCode, confidenceScore, zonosDescription } = await getClassificationDetails(description, rowDestination, tabId);
+  const commercialResponse = await getDutyRates(hsCode, originCountry, itemValue, 'calculateClassifyDuties', rowDestination, tabId);
         const commercialRates = parseDutyRates(commercialResponse, itemValue);
-        const postalResponse = await getDutyRates(hsCode, originCountry, itemValue, 'calculateClassifyPostalDuties', rowDestination);
+  const postalResponse = await getDutyRates(hsCode, originCountry, itemValue, 'calculateClassifyPostalDuties', rowDestination, tabId);
         const postalRates = parseDutyRates(postalResponse, itemValue);
 
         entry = {
@@ -629,7 +634,7 @@ function parseDutyRates(dutyResponse, itemValue) {
   return rates;
 }
 
-async function getClassificationDetails(description, destinationCountry) {
+async function getClassificationDetails(description, destinationCountry, tabId) {
   const query = `mutation classificationsCalculate($inputs: [ClassificationCalculateInput!]!) { classificationsCalculate(input: $inputs) { ...ClassificationResultFieldsWithAlternates } } fragment ClassificationResultFieldsWithAlternates on Classification { ...ClassificationResultFieldsBase } fragment ClassificationResultFieldsBase on Classification { id confidenceScore customsDescription hsCode { code } } `;
   const body = {
     operationName: 'classificationsCalculate',
@@ -652,18 +657,7 @@ async function getClassificationDetails(description, destinationCountry) {
     query,
   };
 
-  const response = await fetchWithRetry(ZONOS_API_URL + 'classificationsCalculate', {
-    method: 'POST',
-    headers: { accept: '*/*', 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    credentials: 'include',
-  });
-
-  if (!response.ok) {
-    throw new Error(`HS Code API failed: ${response.status} ${response.statusText}`);
-  }
-
-  const result = await response.json();
+  const result = await zonosApiWithRetry('classificationsCalculate', body, tabId);
   const classificationResult = result?.data?.classificationsCalculate?.[0];
   const hsCode = classificationResult?.hsCode?.code;
   if (!hsCode) {
@@ -677,7 +671,7 @@ async function getClassificationDetails(description, destinationCountry) {
   };
 }
 
-async function getDutyRates(hsCode, originCountry, itemValue, apiEndpoint, destinationCountry) {
+async function getDutyRates(hsCode, originCountry, itemValue, apiEndpoint, destinationCountry, tabId) {
   const query = `mutation calculateClassifyDuties($originParty: PartyCreateWorkflowInput!, $destinationParty: PartyCreateWorkflowInput!, $payorParty: PartyCreateWorkflowInput!, $items: [ItemCreateWorkflowInput!]!, $landedCostCalculation: LandedCostWorkFlowInput!) { landedCostCalculateWorkflow(input: $landedCostCalculation) { ...LandedCostFragment } } fragment LandedCostFragment on LandedCost { id duties { amount currencyCode formula note } } `;
   const body = {
     operationName: 'calculateClassifyDuties',
@@ -704,18 +698,7 @@ async function getDutyRates(hsCode, originCountry, itemValue, apiEndpoint, desti
     query,
   };
 
-  const response = await fetchWithRetry(ZONOS_API_URL + apiEndpoint, {
-    method: 'POST',
-    headers: { accept: '*/*', 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    credentials: 'include',
-  });
-
-  if (!response.ok) {
-    throw new Error(`Duty Calc API failed: ${response.status} ${response.statusText}`);
-  }
-
-  return await response.json();
+  return await zonosApiWithRetry(apiEndpoint, body, tabId);
 }
 
 async function getCookie(name, url) {
@@ -740,4 +723,114 @@ function sendMessageToTab(tabId, message) {
       reject(error);
     }
   });
+}
+
+async function zonosApiWithRetry(endpoint, body, tabId, retries = 3) {
+  let attempt = 1;
+  let lastError = null;
+  const targetTabId = typeof tabId === 'number' ? tabId : lastActiveZonosTabId;
+
+  while (attempt <= retries) {
+    try {
+      let response = null;
+      if (typeof targetTabId === 'number') {
+        // Try content script first
+        response = await sendMessageToTab(targetTabId, {
+          action: 'zonosApiFetch',
+          endpoint,
+          body,
+          attempt,
+        });
+      }
+
+      // If no response (e.g., content script missing), fall back to direct fetch from background
+      if (!response) {
+        return await zonosApiDirectFetch(endpoint, body);
+      }
+
+      if (!response) {
+        const err = new Error('No response from Zonos content script.');
+        err.retryable = false;
+        // Fallback to direct fetch on this condition as well
+        return await zonosApiDirectFetch(endpoint, body);
+      }
+
+      if (!response.ok) {
+        const status = response.status || 0;
+        const statusText = response.statusText || '';
+        const bodyText = response.bodyText || '';
+        const summary = `${endpoint} failed: ${status} ${statusText}`.trim();
+        const details = bodyText ? ` ${bodyText.slice(0, 500)}` : '';
+        const err = new Error(`${summary}${details}`);
+        err.status = status;
+        err.retryable = status === 0 || status === 429 || status >= 500;
+        throw err;
+      }
+
+      const json = response.jsonBody;
+      if (!json) {
+        const err = new Error('Zonos API returned an empty response.');
+        err.retryable = false;
+        throw err;
+      }
+      return json;
+    } catch (e) {
+      lastError = e;
+      // If the error is due to content script not connected, try direct fetch immediately once
+      if (String(e?.message || '').includes('Receiving end does not exist') || String(e?.message || '').includes('No response from Zonos content script')) {
+        try {
+          return await zonosApiDirectFetch(endpoint, body);
+        } catch (fallbackErr) {
+          lastError = fallbackErr;
+        }
+      }
+      if (!e.retryable || attempt === retries) break;
+      await wait(500 * attempt);
+      attempt += 1;
+    }
+  }
+
+  throw lastError || new Error('Zonos API request failed.');
+}
+
+async function getZonosHeadersFromStorage() {
+  const defaults = { accept: '*/*', 'content-type': 'application/json' };
+  try {
+    const stored = await new Promise((resolve) => {
+      try {
+        chrome.storage.local.get(['zonosOrgId', 'zonosCredentialToken'], (res) => resolve(res || {}));
+      } catch (e) {
+        resolve({});
+      }
+    });
+    if (stored?.zonosOrgId) defaults['x-organization-id'] = stored.zonosOrgId;
+    if (stored?.zonosCredentialToken) defaults['credentialtoken'] = stored.zonosCredentialToken;
+  } catch {}
+  return defaults;
+}
+
+async function zonosApiDirectFetch(endpoint, body) {
+  const headers = await getZonosHeadersFromStorage();
+  const response = await fetchWithRetry(ZONOS_API_URL + endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    credentials: 'include',
+  });
+
+  if (!response.ok) {
+    const status = response.status;
+    const statusText = response.statusText || '';
+    let text = '';
+    try { text = await response.text(); } catch {}
+    const summary = `${endpoint} failed: ${status} ${statusText}`.trim();
+    const details = text ? ` ${text.slice(0, 500)}` : '';
+    throw new Error(`${summary}${details}`);
+  }
+
+  try {
+    return await response.json();
+  } catch (e) {
+    throw new Error('Zonos API returned invalid JSON.');
+  }
 }

@@ -388,6 +388,26 @@
       <textarea id="csvData" placeholder="description_for_zonos,country_of_origin,item_value_usd&#10;&quot;Cotton T-Shirt&quot;,CN,25.99&#10;&quot;Leather Jacket&quot;,IT,299.00"></textarea>
     </div>
 
+    <div class="form-group" style="margin-top: 8px;">
+      <details>
+        <summary style="cursor: pointer; font-weight: 600; color: #4a5568;">Advanced: Zonos headers (optional)</summary>
+        <div style="margin-top: 12px; font-size: 12px; color: #6b7280;">
+          If your Zonos org requires explicit headers, set them here. These are stored locally only and sent to Zonos from the dashboard page context.
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr; gap: 10px; margin-top: 10px;">
+          <div>
+            <label for="zonosOrgId" style="font-weight: 600; font-size: 12px; color: #34495e;">x-organization-id</label>
+            <input id="zonosOrgId" type="text" placeholder="organization_xxxxx" style="width: 100%; padding: 10px; border: 2px solid #e1e8ed; border-radius: 8px; font-size: 13px;" />
+          </div>
+          <div>
+            <label for="zonosCredentialToken" style="font-weight: 600; font-size: 12px; color: #34495e;">credentialtoken</label>
+            <input id="zonosCredentialToken" type="text" placeholder="credential_live_XXXXXXXX" style="width: 100%; padding: 10px; border: 2px solid #e1e8ed; border-radius: 8px; font-size: 13px;" />
+          </div>
+          <div id="zonosSaveStatus" style="font-size: 12px; color: #2c3e50; display: none;">Saved.</div>
+        </div>
+      </details>
+    </div>
+
     <button id="startButton" class="action-button" data-source="zonos">
       Start Processing
     </button>
