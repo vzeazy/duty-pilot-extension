@@ -39,16 +39,47 @@ document.addEventListener('DOMContentLoaded', () => {
   const banner = document.getElementById('progressBanner');
   const counts = document.getElementById('progressCounts');
   const fill = document.getElementById('progressFill');
+  const csvFormatInfo = document.getElementById('csvFormatInfo');
+
+  let activeSource = 'zonos';
+  let activeTabId = null;
+
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const url = tabs?.[0]?.url || '';
+    activeTabId = tabs?.[0]?.id ?? null;
+    if (url.includes('ship.stallionexpress.ca')) {
+      activeSource = 'stallion';
+      if (csvFormatInfo) {
+        csvFormatInfo.textContent = 'Required headers: hts_code, country_of_origin, destination_country (optional). First row must be headers.';
+      }
+      csvDataText.placeholder = 'hts_code,country_of_origin,destination_country\n8205.59.55.10,CA,US\n9503.00.00.73,CN';
+    } else {
+      activeSource = 'zonos';
+      if (csvFormatInfo) {
+        csvFormatInfo.textContent = 'Required headers: description_for_zonos, country_of_origin, item_value_usd. First row must be headers.';
+      }
+      csvDataText.placeholder = 'description_for_zonos,country_of_origin,item_value_usd\n"Cotton T-Shirt",CN,25.99\n"Leather Jacket",IT,299.00';
+    }
+    startButton.dataset.source = activeSource;
+    if (activeTabId !== null) {
+      startButton.dataset.tabId = String(activeTabId);
+    }
+  });
 
   // Download sample CSV handler
   downloadSampleBtn.addEventListener('click', () => {
-    // Define the CSV content
-    const csvContent = [
-      "description_for_zonos,country_of_origin,item_value_usd",
-      '"Cotton T-Shirt",CN,25.99',
-      '"Leather Jacket",IT,299.00',
-      '"Running Shoes (pair)",VN,89.50'
-    ].join('\n');
+    const csvContent = activeSource === 'stallion'
+      ? [
+          'hts_code,country_of_origin,destination_country',
+          '8205.59.55.10,CA,US',
+          '9503.00.00.73,CN,CA'
+        ].join('\n')
+      : [
+          'description_for_zonos,country_of_origin,item_value_usd',
+          '"Cotton T-Shirt",CN,25.99',
+          '"Leather Jacket",IT,299.00',
+          '"Running Shoes (pair)",VN,89.50'
+        ].join('\n');
 
     // Create a Blob and trigger a download
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -118,23 +149,39 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const destinationCountry = document.getElementById('destinationCountry').value;
-    chrome.runtime.sendMessage({ action: 'startProcessing', data: csvData, destinationCountry: destinationCountry
-    }, (response) => {
-      if (chrome.runtime.lastError) {
-        statusDiv.textContent = `❌ Error: ${chrome.runtime.lastError.message}`;
-        if (banner) banner.style.display = 'none';
-      } else if (response.status === 'success') {
-        statusDiv.textContent = '✅ Success! File has been downloaded.';
-        displayResultsPreview(response.data); // Call our new function
-        downloadCsvBtn.style.display = 'block'; // Show the CSV button
-        // Hide banner when complete
-        if (banner) banner.style.display = 'none';
-      } else {
-        statusDiv.textContent = `❌ Error: ${response.message}`;
-        if (banner) banner.style.display = 'none';
+
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      activeTabId = tabs?.[0]?.id ?? activeTabId;
+      if (activeTabId !== null) {
+        startButton.dataset.tabId = String(activeTabId);
       }
-      startButton.disabled = false;
-      startButton.textContent = startButton.dataset.originalText || 'Start Processing';
+
+      chrome.runtime.sendMessage({
+        action: 'startProcessing',
+        data: csvData,
+        destinationCountry,
+        source: startButton.dataset.source || activeSource || 'zonos',
+        tabId: activeTabId,
+      }, (response) => {
+        if (chrome.runtime.lastError) {
+          statusDiv.textContent = `❌ Error: ${chrome.runtime.lastError.message}`;
+          if (banner) banner.style.display = 'none';
+        } else if (response?.status === 'success') {
+          const resultSource = response.data?.source ? response.data.source.toUpperCase() : 'RESULTS';
+          statusDiv.textContent = `✅ Success! ${resultSource} data downloaded.`;
+          displayResultsPreview(response.data);
+          downloadCsvBtn.style.display = 'block';
+          if (banner) banner.style.display = 'none';
+        } else if (response) {
+          statusDiv.textContent = `❌ Error: ${response.message}`;
+          if (banner) banner.style.display = 'none';
+        } else {
+          statusDiv.textContent = '❌ Error: No response from background script.';
+          if (banner) banner.style.display = 'none';
+        }
+        startButton.disabled = false;
+        startButton.textContent = startButton.dataset.originalText || 'Start Processing';
+      });
     });
   });
 
@@ -165,24 +212,38 @@ document.addEventListener('DOMContentLoaded', () => {
 
 function displayResultsPreview(data) {
   const previewDiv = document.getElementById('resultsPreview');
-  if (!data || !data.entries || data.entries.length === 0) {
+  const duties = data?.duties;
+  if (!Array.isArray(duties) || duties.length === 0) {
     previewDiv.innerHTML = '';
     return;
   }
-  // keep the data for CSV export
+
   window.__lastResultsData = data;
 
-  let tableHTML = '<h3 style="margin-bottom: 10px; color: #2c3e50; font-size: 16px;">Results Preview</h3>';
+  const sourceLabel = data?.source ? data.source.toUpperCase() : 'UNKNOWN';
+  const generatedAt = data?.generatedAt ? new Date(data.generatedAt).toLocaleString() : 'N/A';
+
+  let tableHTML = '<div style="margin-bottom: 8px; font-size: 12px; color: #4a5568;">';
+  tableHTML += `<strong>Source:</strong> ${sourceLabel} &nbsp;•&nbsp; <strong>Generated:</strong> ${generatedAt}`;
+  tableHTML += '</div>';
   tableHTML += '<table style="width: 100%; border-collapse: collapse; font-size: 12px; background-color: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">';
-  tableHTML += '<thead><tr style="background-color: #667eea; color: white;"><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Description</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">HS Code</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Status</th></tr></thead>';
+  tableHTML += '<thead><tr style="background-color: #667eea; color: white;"><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Description</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">HS Code</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Tariffs</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Status</th></tr></thead>';
   tableHTML += '<tbody>';
 
-  for (const entry of data.entries) {
-    const hasError = entry.error;
+  for (const entry of duties) {
+    const hasError = Boolean(entry.error);
     const rowStyle = hasError ? 'background-color: #fff5f5;' : 'background-color: #f8f9fa;';
+    const tariffsPreview = Array.isArray(entry.tariffs) && entry.tariffs.length > 0
+      ? entry.tariffs
+          .slice(0, 3)
+          .map((tariff) => `${tariff.code || 'N/A'} (${((tariff.rate ?? 0) * 100).toFixed(2)}%)`)
+          .join(', ')
+      : 'None';
+
     tableHTML += `<tr style="${rowStyle}">`;
     tableHTML += `<td style="border: 1px solid #ddd; padding: 8px; max-width: 150px; overflow: hidden; text-overflow: ellipsis;">${entry.description || 'N/A'}</td>`;
-    tableHTML += `<td style="border: 1px solid #ddd; padding: 8px;">${entry.hs_code || 'Error'}</td>`;
+    tableHTML += `<td style="border: 1px solid #ddd; padding: 8px;">${entry.hsCode || 'N/A'}</td>`;
+    tableHTML += `<td style="border: 1px solid #ddd; padding: 8px;">${tariffsPreview}</td>`;
     tableHTML += `<td style="border: 1px solid #ddd; padding: 8px;">${hasError ? '❌ Failed' : '✅ Success'}</td>`;
     tableHTML += '</tr>';
   }
@@ -191,35 +252,86 @@ function displayResultsPreview(data) {
   previewDiv.innerHTML = tableHTML;
 }
 
-// Lightweight CSV converter mirroring backend order
-function convertJsonToCsv(jsonData) {
-  if (!jsonData || !jsonData.entries || jsonData.entries.length === 0) return '';
-  const entries = jsonData.entries;
-  const fixedHeaders = ['hs_code', 'zonos_customs_description', 'confidence_score', 'error'];
-  const passThroughHeaders = new Set();
-  const rateKeys = new Set();
+function flattenValue(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch (error) {
+      return String(value);
+    }
+  }
+  return String(value);
+}
 
-  entries.forEach(entry => {
-    Object.keys(entry).forEach(key => {
-      if (!fixedHeaders.includes(key) && key !== 'commercial' && key !== 'postal') {
-        passThroughHeaders.add(key);
+function convertJsonToCsv(jsonData) {
+  const duties = jsonData?.duties;
+  if (!Array.isArray(duties) || duties.length === 0) {
+    return '';
+  }
+
+  const baseHeaders = ['hsCode', 'originCountry', 'destinationCountry', 'description', 'error'];
+  const extraFields = new Set();
+  let maxTariffs = 0;
+
+  duties.forEach((entry) => {
+    Object.keys(entry || {}).forEach((key) => {
+      if (!['hsCode', 'originCountry', 'destinationCountry', 'description', 'tariffs', 'error'].includes(key)) {
+        extraFields.add(key);
       }
     });
-    if (entry.commercial?.rates) Object.keys(entry.commercial.rates).forEach(k => rateKeys.add(`commercial_${k}`));
-    if (entry.postal?.rates) Object.keys(entry.postal.rates).forEach(k => rateKeys.add(`postal_${k}`));
+    if (Array.isArray(entry?.tariffs)) {
+      maxTariffs = Math.max(maxTariffs, entry.tariffs.length);
+    }
   });
 
-  const headers = [...Array.from(passThroughHeaders).sort(), ...fixedHeaders, ...Array.from(rateKeys).sort()];
-  const escape = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-  const rows = entries.map(entry => {
+  const sortedExtras = Array.from(extraFields).sort();
+  const tariffHeaders = [];
+  for (let i = 0; i < maxTariffs; i++) {
+    const index = i + 1;
+    tariffHeaders.push(
+      `tariff_${index}_code`,
+      `tariff_${index}_description`,
+      `tariff_${index}_rate`,
+      `tariff_${index}_type`
+    );
+  }
+
+  const headers = [...baseHeaders, ...sortedExtras, ...tariffHeaders];
+  const escapeCell = (cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`;
+
+  const rows = duties.map((entry) => {
     const row = {};
-    headers.forEach(h => row[h] = '');
-    Object.entries(entry).forEach(([k,v]) => {
-      if (headers.includes(k)) row[k] = v;
+    headers.forEach((header) => {
+      row[header] = '';
     });
-    if (entry.commercial?.rates) Object.entries(entry.commercial.rates).forEach(([k,v]) => row[`commercial_${k}`] = v);
-    if (entry.postal?.rates) Object.entries(entry.postal.rates).forEach(([k,v]) => row[`postal_${k}`] = v);
-    return headers.map(h => escape(row[h])).join(',');
+
+    row.hsCode = entry.hsCode || '';
+    row.originCountry = entry.originCountry || '';
+    row.destinationCountry = entry.destinationCountry || '';
+    row.description = entry.description || '';
+    row.error = entry.error || '';
+
+    sortedExtras.forEach((field) => {
+      if (field in entry) {
+        row[field] = flattenValue(entry[field]);
+      }
+    });
+
+    const tariffs = Array.isArray(entry.tariffs) ? entry.tariffs : [];
+    for (let i = 0; i < maxTariffs; i++) {
+      const index = i + 1;
+      const tariff = tariffs[i];
+      row[`tariff_${index}_code`] = tariff?.code ?? '';
+      row[`tariff_${index}_description`] = tariff?.description ?? '';
+      row[`tariff_${index}_rate`] = tariff?.rate ?? '';
+      row[`tariff_${index}_type`] = tariff?.type ?? '';
+    }
+
+    return headers.map((header) => escapeCell(row[header])).join(',');
   });
+
   return [headers.join(','), ...rows].join('\n');
 }

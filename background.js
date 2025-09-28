@@ -1,286 +1,725 @@
-// This script runs as a background service worker.
+'use strict';
+
+const ZONOS_API_URL = 'https://dashboard.zonos.com/api/graphql/internal/';
+const STALLION_API_URL = 'https://ship.stallionexpress.ca/api/duty-calculator/calculate';
+const STALLION_BASE_URL = 'https://ship.stallionexpress.ca/';
+const BASE_DELAY_MS = 1000;
+const JITTER_MS = 500;
+
+let lastSuccessfulResult = null;
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'startProcessing') {
-    runZonosAutomation(request.data, request.destinationCountry)
+    const source = request.source === 'stallion' ? 'stallion' : 'zonos';
+    const automationFunction = source === 'stallion' ? runStallionAutomation : runZonosAutomation;
+
+    automationFunction(request.data, request.destinationCountry || 'US', request.tabId)
       .then((finalData) => sendResponse({ status: 'success', data: finalData }))
-      .catch(err => sendResponse({ status: 'error', message: err.message }));
-    return true; // Indicates that the response is sent asynchronously
+      .catch((err) => sendResponse({ status: 'error', message: err.message }));
+
+    return true; // asynchronous response
   }
 });
 
-async function runZonosAutomation(csvData, destinationCountry) {
+async function runZonosAutomation(csvData, destinationCountry, _tabId) {
+  const parsedCsv = parseCsv(csvData);
+  const { rows: products, normalizedHeaders } = parsedCsv;
+
+  if (!products.length) {
+    throw new Error('No valid data rows found in CSV.');
+  }
+
+  if (!hasColumn(normalizedHeaders, ['description_for_zonos', 'description'])) {
+    throw new Error('CSV is missing the required column: description_for_zonos');
+  }
+  if (!hasColumn(normalizedHeaders, ['country_of_origin', 'origin', 'country'])) {
+    throw new Error('CSV is missing the required column: country_of_origin');
+  }
+  if (!hasColumn(normalizedHeaders, ['item_value_usd', 'item_value', 'value', 'price', 'declared_value'])) {
+    throw new Error('CSV is missing the required column: item_value_usd');
+  }
+
+  const defaultDestination = safeUpper(destinationCountry || 'US');
   const cache = new Map();
-  // --- SCRIPT CONFIGURATION ---
-  const ZONOS_HEADERS = { "accept": "*/*", "content-type": "application/json" };
-  const API_URL = "https://dashboard.zonos.com/api/graphql/internal/";
-  const DESTINATION_COUNTRY = destinationCountry || "US";
-  const BASE_DELAY_MS = 1000; const JITTER_MS = 500;
+  const duties = [];
 
-  // --- HELPER FUNCTIONS ---
+  for (let index = 0; index < products.length; index++) {
+    const product = products[index];
+    const description = getFirstAvailable(product, ['description_for_zonos', 'description']);
+    const originCountry = safeUpper(getFirstAvailable(product, ['country_of_origin', 'origin', 'country']));
+    const itemValueRaw = getFirstAvailable(product, ['item_value_usd', 'item_value', 'value', 'price', 'declared_value']);
+    const rowDestination = safeUpper(getFirstAvailable(product, ['destination_country', 'ship_to_country'])) || defaultDestination;
 
-  // ★★★ REFACTORED CSV PARSER - Greedy version that captures all columns ★★★
-  function parseCsv(text) {
-    if (!text || !text.trim()) return [];
-    const lines = text.trim().split(/\r?\n/).filter(line => line.trim());
-    if (lines.length < 2) throw new Error("CSV must have a header and at least one data row.");
-
-    const headers = lines.shift().split(',').map(h => h.trim());
-    const requiredHeaders = ['description_for_zonos', 'country_of_origin', 'item_value_usd'];
-    
-    // Check if at least the required headers are present (using synonyms)
-    const lowerCaseHeaders = headers.map(h => h.toLowerCase().replace(/\s+/g, '_'));
-    const hasDesc = lowerCaseHeaders.some(h => ['description_for_zonos', 'description'].includes(h));
-    const hasOrigin = lowerCaseHeaders.some(h => ['country_of_origin', 'origin', 'country'].includes(h));
-    const hasValue = lowerCaseHeaders.some(h => ['item_value_usd', 'value', 'price', 'declared_value'].includes(h));
-    
-    if (!hasDesc || !hasOrigin || !hasValue) {
-      throw new Error("CSV is missing one of the required headers: description_for_zonos, country_of_origin, item_value_usd");
+    if (!description || !originCountry || !itemValueRaw) {
+      const message = 'Skipped row due to missing essential data.';
+      duties.push({
+        hsCode: '',
+        originCountry,
+        destinationCountry: rowDestination,
+        description: description || '',
+        tariffs: [],
+        error: message,
+        ...product,
+      });
+      reportError(message);
+      sendProgressUpdate(index + 1, products.length);
+      continue;
     }
 
-    return lines.map(line => {
-      const values = (line.match(/(".*?"|[^",]+)(?=\s*,|\s*$)/g) || []).map(v => v.replace(/^"|"$/g, '').trim());
-      const rowObject = {};
-      headers.forEach((header, index) => {
-        // Use a cleaned-up header as the key
-        const key = header.toLowerCase().replace(/\s+/g, '_');
-        rowObject[key] = values[index] || '';
-        
-        // Also map synonyms to canonical keys for backward compatibility
-        const lowerKey = key.toLowerCase();
-        if (lowerKey === 'description' && !rowObject['description_for_zonos']) {
-          rowObject['description_for_zonos'] = values[index] || '';
-        } else if (['origin', 'country'].includes(lowerKey) && !rowObject['country_of_origin']) {
-          rowObject['country_of_origin'] = values[index] || '';
-        } else if (['value', 'price', 'declared_value'].includes(lowerKey) && !rowObject['item_value_usd']) {
-          rowObject['item_value_usd'] = values[index] || '';
-        } else if (['ship_to', 'destination', 'destination_country'].includes(lowerKey) && !rowObject['ship_to_country']) {
-          rowObject['ship_to_country'] = values[index] || '';
-        }
-      });
-      return rowObject;
-    });
-  }
+    const cacheKey = `${description}|${originCountry}|${rowDestination}`;
+    let entry;
 
-  function downloadJson(data, filename) {
-    const jsonStr = JSON.stringify(data, null, 2);
-    // Ensure proper MIME type and file extension
-    let safeName = filename || 'DutyPilot_Results.json';
-    if (!/\.json$/i.test(safeName)) {
-      safeName = safeName.replace(/\.[^./\\]+$/, '');
-      safeName += '.json';
-    }
-    const dataUrl = 'data:application/json;charset=utf-8,' + encodeURIComponent(jsonStr);
-    chrome.downloads.download({ url: dataUrl, filename: safeName });
-  }
-
-  function convertJsonToCsv(jsonData) {
-    if (!jsonData || !jsonData.entries || jsonData.entries.length === 0) return "";
-
-    const entries = jsonData.entries;
-    const fixedHeaders = ['hs_code', 'zonos_customs_description', 'confidence_score', 'error'];
-    const passThroughHeaders = new Set();
-    const rateKeys = new Set();
-
-    // First pass: discover all original and new columns
-    entries.forEach(entry => {
-      Object.keys(entry).forEach(key => {
-        if (!fixedHeaders.includes(key) && key !== 'commercial' && key !== 'postal') {
-          passThroughHeaders.add(key);
-        }
-      });
-      if (entry.commercial?.rates) Object.keys(entry.commercial.rates).forEach(k => rateKeys.add(`commercial_${k}`));
-      if (entry.postal?.rates) Object.keys(entry.postal.rates).forEach(k => rateKeys.add(`postal_${k}`));
-    });
-
-    const sortedPassThrough = Array.from(passThroughHeaders).sort();
-    const sortedRates = Array.from(rateKeys).sort();
-
-    // Assemble the final header order
-    const headers = [...sortedPassThrough, ...fixedHeaders, ...sortedRates];
-    
-    const escapeCsvCell = (cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`;
-    const headerRow = headers.join(',');
-
-    const dataRows = entries.map(entry => {
-      const rowMap = new Map();
-      // Populate map with all data for this row
-      headers.forEach(header => rowMap.set(header, '')); // Default to blank
-
-      Object.entries(entry).forEach(([key, value]) => {
-        if (passThroughHeaders.has(key) || fixedHeaders.includes(key)) {
-          rowMap.set(key, value);
-        }
-      });
-      
-      if (entry.commercial?.rates) {
-        Object.entries(entry.commercial.rates).forEach(([k, v]) => rowMap.set(`commercial_${k}`, v));
-      }
-      if (entry.postal?.rates) {
-        Object.entries(entry.postal.rates).forEach(([k, v]) => rowMap.set(`postal_${k}`, v));
-      }
-      
-      return headers.map(header => escapeCsvCell(rowMap.get(header))).join(',');
-    });
-
-    return [headerRow, ...dataRows].join('\n');
-  }
-
-  async function fetchWithRetry(url, options, retries = 3, delay = 1000) {
-    for (let i = 0; i < retries; i++) {
+    if (cache.has(cacheKey)) {
+      entry = deepClone(cache.get(cacheKey));
+      sendProgressUpdate(index + 1, products.length);
+    } else {
       try {
-        const response = await fetch(url, options);
-        if (response.ok || (response.status >= 400 && response.status < 500)) {
-          return response;
+        sendProgressUpdate(index + 1, products.length);
+
+        const itemValue = parseFloat(String(itemValueRaw).replace(/[^0-9.\-]/g, ''));
+        if (Number.isNaN(itemValue) || itemValue <= 0) {
+          throw new Error('Item value must be a positive number.');
         }
-        console.warn(`Attempt ${i + 1} failed with status ${response.status}. Retrying...`);
+
+        const { hsCode, confidenceScore, zonosDescription } = await getClassificationDetails(description, rowDestination);
+        const commercialResponse = await getDutyRates(hsCode, originCountry, itemValue, 'calculateClassifyDuties', rowDestination);
+        const commercialRates = parseDutyRates(commercialResponse, itemValue);
+        const postalResponse = await getDutyRates(hsCode, originCountry, itemValue, 'calculateClassifyPostalDuties', rowDestination);
+        const postalRates = parseDutyRates(postalResponse, itemValue);
+
+        entry = {
+          hsCode,
+          originCountry,
+          destinationCountry: rowDestination,
+          description,
+          confidenceScore,
+          zonosCustomsDescription: zonosDescription,
+          tariffs: transformZonosRatesToTariffs(commercialRates),
+          postalRates,
+          ...product,
+        };
+
+        if (!entry.tariffs.length) {
+          entry.tariffs.push({
+            code: 'GENERAL_DUTY',
+            description: 'General Duty',
+            rate: 0,
+            type: 'MFN',
+          });
+        }
+
+        cache.set(cacheKey, deepClone(entry));
       } catch (error) {
-        console.warn(`Attempt ${i + 1} failed with a network error.Retrying...`, error);
-      }
-      if (i < retries - 1) {
-        await new Promise(resolve => setTimeout(resolve, delay));
+        const message = `Failed on "${description}|${originCountry}": ${error.message}`;
+        reportError(message);
+        entry = {
+          hsCode: '',
+          originCountry,
+          destinationCountry: rowDestination,
+          description,
+          tariffs: [],
+          error: error.message,
+          ...product,
+        };
       }
     }
-    throw new Error(`API request failed after ${retries} attempts.`);
+
+    duties.push(entry);
+
+    const delay = BASE_DELAY_MS + Math.random() * JITTER_MS;
+    await wait(delay);
   }
 
-  function parseDutyRates(dutyResponse, itemValue) { const rates = {}; const duties = dutyResponse?.data?.landedCostCalculateWorkflow?.[0]?.duties; if (!duties) { console.warn("Could not find duties array.", dutyResponse); return rates; } if (duties.length === 0) { rates['duty'] = 0.0; return rates; } for (const duty of duties) { let rate = 0.0; const formula = duty.formula || ""; const rateMatch = formula.match(/(\d+(\.\d+)?)\s*%/); if (rateMatch && rateMatch[1]) { rate = parseFloat(rateMatch[1]) / 100.0; } else if (duty.amount > 0 && parseFloat(itemValue) > 0) { rate = parseFloat(duty.amount) / parseFloat(itemValue); } let key = (duty.note || 'general_duty').toLowerCase().trim().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, ''); rates[key] = (rates[key] || 0) + rate; } for (const key in rates) { rates[key] = parseFloat(rates[key].toFixed(6)); } return rates; }
+  return finalizeAndDownload('zonos', duties);
+}
 
-  // --- API CALL FUNCTIONS ---
-  async function getClassificationDetails(description, destinationCountry) {
-    const query = `mutation classificationsCalculate($inputs: [ClassificationCalculateInput!]!) { classificationsCalculate(input: $inputs) { ...ClassificationResultFieldsWithAlternates } } fragment ClassificationResultFieldsWithAlternates on Classification { ...ClassificationResultFieldsBase } fragment ClassificationResultFieldsBase on Classification { id confidenceScore customsDescription hsCode { code } } `;
-    const body = {
-      operationName: "classificationsCalculate",
-      variables: { inputs: [{ categories: [], configuration: { hsCodeProvided: "", hsCodeProvidedTreatment: "IGNORE", shipToCountries: [destinationCountry] }, description: "", imageUrl: "", material: "", name: description }] },
-      query: query
-    };
-    const response = await fetchWithRetry(API_URL + 'classificationsCalculate', {
-      method: 'POST', headers: ZONOS_HEADERS, body: JSON.stringify(body), credentials: 'include'
-    });
-    if (!response.ok) throw new Error(`HS Code API failed: ${response.status} ${response.statusText} `);
-    const result = await response.json();
-    const classificationResult = result?.data?.classificationsCalculate[0];
-    const hsCode = classificationResult?.hsCode?.code;
-    if (!hsCode) { console.error("Could not find HS Code:", result); throw new Error("Could not extract HS Code."); }
-    return {
-      hsCode: hsCode, confidenceScore: classificationResult?.confidenceScore || null, zonosDescription: classificationResult?.customsDescription || 'N/A'
-    };
+async function runStallionAutomation(csvData, destinationCountry, tabId) {
+  const parsedCsv = parseCsv(csvData);
+  const { rows: items, normalizedHeaders } = parsedCsv;
+
+  if (!items.length) {
+    throw new Error('No valid data rows found in CSV.');
   }
 
-  async function getDutyRates(hsCode, originCountry, itemValue, apiEndpoint, destinationCountry) {
-    const query = `mutation calculateClassifyDuties($originParty: PartyCreateWorkflowInput!, $destinationParty: PartyCreateWorkflowInput!, $payorParty: PartyCreateWorkflowInput!, $items: [ItemCreateWorkflowInput!]!, $landedCostCalculation: LandedCostWorkFlowInput!) { landedCostCalculateWorkflow(input: $landedCostCalculation) { ...LandedCostFragment } } fragment LandedCostFragment on LandedCost { id duties { amount currencyCode formula note } } `;
-    const body = {
-      operationName: "calculateClassifyDuties",
-      variables: {
-        destinationParty: { location: { countryCode: destinationCountry }, type: "DESTINATION" },
-        items: [{ amount: parseFloat(itemValue.replace(/[^0-9.-]/g, '')), countryOfOrigin: originCountry, currencyCode: "USD", hsCode: hsCode, quantity: 1 }],
-        landedCostCalculation: { currencyCode: "USD", endUse: "NOT_FOR_RESALE", quoteType: "PREPAY_INVOICE", tariffRate: "ZONOS_PREFERRED" },
-        originParty: { location: { countryCode: originCountry }, type: "ORIGIN" },
-        payorParty: { location: { countryCode: originCountry }, type: "PAYOR" }
-      },
-      query: query
-    };
-    const response = await fetchWithRetry(API_URL + apiEndpoint, {
-      method: 'POST', headers: ZONOS_HEADERS, body: JSON.stringify(body), credentials: 'include'
-    });
-    if (!response.ok) throw new Error(`Duty Calc API failed: ${response.status} ${response.statusText} `);
-    return await response.json();
+  if (!hasColumn(normalizedHeaders, ['hts_code', 'hs_code'])) {
+    throw new Error('CSV is missing the required column: hts_code');
+  }
+  if (!hasColumn(normalizedHeaders, ['country_of_origin', 'origin', 'country'])) {
+    throw new Error('CSV is missing the required column: country_of_origin');
   }
 
-  // --- MAIN EXECUTION ---
-  console.log("🚀 Starting DutyPilot automation process...");
-  let products;
-  try {
-    products = parseCsv(csvData);
-  } catch (error) {
-    console.error("CSV Parsing Error:", error.message);
-    // Throw the error so the popup can display it
+  if (typeof tabId !== 'number') {
+    throw new Error('Unable to locate the Stallion Express tab. Please open the Stallion page and try again.');
+  }
+
+  const xsrfToken = await getCookie('XSRF-TOKEN', STALLION_BASE_URL);
+  if (!xsrfToken) {
+    throw new Error('Could not authenticate with Stallion Express. Please ensure you are logged in.');
+  }
+
+  const defaultDestination = safeUpper(destinationCountry || 'US');
+  const cache = new Map();
+  const duties = [];
+
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    const htsCodeRaw = getFirstAvailable(item, ['hts_code', 'hs_code']);
+    const originCountry = safeUpper(getFirstAvailable(item, ['country_of_origin', 'origin', 'country']));
+    const destination = safeUpper(getFirstAvailable(item, ['destination_country', 'ship_to_country'])) || defaultDestination;
+
+    if (!htsCodeRaw || !originCountry) {
+      const message = 'Skipped row due to missing HTS code or country_of_origin.';
+      duties.push({
+        hsCode: '',
+        originCountry,
+        destinationCountry: destination,
+        description: '',
+        tariffs: [],
+        error: message,
+        ...item,
+      });
+      reportError(message);
+      sendProgressUpdate(index + 1, items.length);
+      continue;
+    }
+
+    const htsCode = String(htsCodeRaw).trim();
+    const cacheKey = `${htsCode}|${originCountry}|${destination}`;
+    let entry;
+
+    if (cache.has(cacheKey)) {
+      entry = deepClone(cache.get(cacheKey));
+      sendProgressUpdate(index + 1, items.length);
+    } else {
+      try {
+        sendProgressUpdate(index + 1, items.length);
+
+        const payload = {
+          hts_code: htsCode,
+          country_of_origin: originCountry,
+          destination_country: destination,
+          shipment_value: 100,
+          shipment_currency: 'USD',
+          apply_spi_codes: true,
+        };
+
+        const rawData = await callStallionApiWithRetry(tabId, xsrfToken, payload);
+        const displayData = rawData?.data?.display;
+
+        if (displayData && Array.isArray(displayData.lines)) {
+          const lines = displayData.lines;
+          const firstLine = lines[0] || { rows: [] };
+          const description = rawData?.data?.base?.full_description || `Duty data for HTS ${htsCode}`;
+          entry = {
+            hsCode,
+            originCountry,
+            destinationCountry: destination,
+            description,
+            tariffs: mapStallionRowsToTariffs(firstLine.rows, htsCode),
+            ...item,
+          };
+        } else if (rawData && typeof rawData.duty_rate !== 'undefined') {
+          entry = {
+            hsCode,
+            originCountry,
+            destinationCountry: destination,
+            description: rawData.description || `Duty/Tax data for HTS ${htsCode}`,
+            tariffs: buildCanadianTariffs(rawData),
+            ...item,
+          };
+        } else {
+          throw new Error('Unrecognized Stallion API response structure.');
+        }
+
+        if (!entry.tariffs.length) {
+          entry.tariffs.push({
+            code: htsCode,
+            description: 'General Duty',
+            rate: 0,
+            type: 'MFN',
+          });
+        }
+
+        cache.set(cacheKey, deepClone(entry));
+      } catch (error) {
+        const message = `Failed on "${htsCode}|${originCountry}": ${error.message}`;
+        reportError(message);
+        entry = {
+          hsCode: htsCode,
+          originCountry,
+          destinationCountry: destination,
+          description: '',
+          tariffs: [],
+          error: error.message,
+          ...item,
+        };
+      }
+    }
+
+    duties.push(entry);
+
+    const delay = BASE_DELAY_MS + Math.random() * JITTER_MS;
+    await wait(delay);
+  }
+
+  return finalizeAndDownload('stallion', duties);
+}
+
+function finalizeAndDownload(source, duties) {
+  const output = {
+    source,
+    generatedAt: new Date().toISOString(),
+    duties,
+  };
+
+  lastSuccessfulResult = deepClone(output);
+
+  const filename = buildFilename(source);
+  downloadJson(output, filename);
+  return output;
+}
+
+function buildFilename(source) {
+  const iso = new Date().toISOString();
+  const datePart = iso.slice(0, 10);
+  return `DutyPilot_Export_${source}_${datePart}.json`;
+}
+
+function downloadJson(data, filename) {
+  const jsonStr = JSON.stringify(data, null, 2);
+  const safeName = /\.json$/i.test(filename) ? filename : `${filename}.json`;
+  const dataUrl = 'data:application/json;charset=utf-8,' + encodeURIComponent(jsonStr);
+  chrome.downloads.download({ url: dataUrl, filename: safeName });
+}
+
+async function callStallionApiWithRetry(tabId, xsrfToken, payload, retries = 3) {
+  let attempt = 1;
+  let lastError = null;
+
+  while (attempt <= retries) {
+    try {
+      return await callStallionApiOnce(tabId, xsrfToken, payload, attempt);
+    } catch (error) {
+      lastError = error;
+      const retryable = error?.retryable ?? false;
+      if (!retryable || attempt === retries) {
+        throw error;
+      }
+      const backoff = 500 * attempt;
+      await wait(backoff);
+      attempt += 1;
+    }
+  }
+
+  throw lastError || new Error('Stallion API request failed.');
+}
+
+async function callStallionApiOnce(tabId, xsrfToken, payload, attempt) {
+  const response = await sendMessageToTab(tabId, {
+    action: 'stallionApiFetch',
+    url: STALLION_API_URL,
+    payload,
+    xsrfToken,
+    attempt,
+  });
+
+  if (!response) {
+    const error = new Error('No response from Stallion content script.');
+    error.retryable = false;
     throw error;
   }
 
-  if (products.length === 0) { throw new Error("No valid data rows found in CSV."); }
-
-  const finalEntries = [];
-  for (const product of products) {
-    // ★★★ SIMPLIFIED DATA ACCESS ★★★
-    const { description_for_zonos, country_of_origin, item_value_usd, ship_to_country } = product;
-
-    // The check for missing data is now more direct
-    if (!description_for_zonos || !country_of_origin || !item_value_usd) {
-      const errorMessage = `Skipped row due to missing essential data.`;
-      finalEntries.push({ ...product, error: errorMessage });
-      chrome.runtime.sendMessage({ action: 'logError', message: errorMessage });
-      continue;
-    }
-    try {
-      // Determine the destination for this specific row.
-      const rowDestination = (ship_to_country || DESTINATION_COUNTRY).toUpperCase();
-      const cacheKey = `${description_for_zonos}|${country_of_origin}|${rowDestination}`;
-
-      let resultData;
-
-      if (cache.has(cacheKey)) {
-        // CACHE HIT: Reuse the previous result
-        console.log(`CACHE HIT for key: "${cacheKey}"`);
-        resultData = cache.get(cacheKey);
-        // We still need to send a progress update
-        const progress = `Processing item ${finalEntries.length + 1} of ${products.length}... (Cached)`;
-        chrome.runtime.sendMessage({ action: 'updateProgress', current: finalEntries.length + 1, total: products.length });
-
-      } else {
-        // CACHE MISS: Do the API calls
-        console.log(`CACHE MISS for key: "${cacheKey}". Fetching from API...`);
-        chrome.runtime.sendMessage({
-          action: 'updateProgress',
-          current: finalEntries.length + 1,
-          total: products.length
-        });
-
-        const { hsCode, confidenceScore, zonosDescription } = await getClassificationDetails(description_for_zonos, rowDestination);
-        const commercialResponse = await getDutyRates(hsCode, country_of_origin, item_value_usd, 'calculateClassifyDuties', rowDestination);
-        const commercialRates = parseDutyRates(commercialResponse, item_value_usd);
-        const postalResponse = await getDutyRates(hsCode, country_of_origin, item_value_usd, 'calculateClassifyPostalDuties', rowDestination);
-        const postalRates = parseDutyRates(postalResponse, item_value_usd);
-        
-        resultData = {
-          hs_code: hsCode,
-          zonos_customs_description: zonosDescription,
-          confidence_score: confidenceScore,
-          postal: { rates: postalRates },
-          commercial: { rates: commercialRates }
-        };
-        
-        // Save the new result to the cache for next time
-        cache.set(cacheKey, resultData);
-      }
-      
-      // This line combines the original product data (like SKU) with the new data from Zonos.
-      finalEntries.push({
-        ...product, // This carries over all original columns
-        ...resultData // This adds the hs_code, rates, etc.
-      });
-
-    } catch (error) {
-      const errorMessage = `Failed on "${description_for_zonos}|${country_of_origin}": ${error.message} `;
-      // Inside the 'catch' block, also carry over the original data.
-      finalEntries.push({
-        ...product,
-        error: error.message
-      });
-      console.error(`❌ ${errorMessage} `);
-      chrome.runtime.sendMessage({ action: 'logError', message: errorMessage });
-    }
-    const delay = BASE_DELAY_MS + Math.random() * JITTER_MS;
-    await new Promise(resolve => setTimeout(resolve, delay));
+  if (response.error) {
+    const error = new Error(response.error);
+    error.status = response.status || 0;
+    error.retryable = true;
+    throw error;
   }
-  const finalJsonOutput = {
-    destinationCountry: DESTINATION_COUNTRY, source: "zonos", version: 1,
-    lastUpdated: new Date().toISOString(), entries: finalEntries
+
+  if (!response.ok) {
+    const status = response.status || 0;
+    let message;
+    if (status === 401) {
+      message = 'Stallion API returned 401 (unauthorized). Please ensure you are logged in to Stallion Express in this tab and retry.';
+    } else {
+      const summary = `Stallion API failed: ${status} ${response.statusText || ''}`.trim();
+      const details = response.bodyText ? ` ${response.bodyText}` : '';
+      message = `${summary}${details}`;
+    }
+    const error = new Error(message);
+    error.status = status;
+    error.retryable = status === 0 || status === 429 || status >= 500;
+    throw error;
+  }
+
+  if (!response.jsonBody) {
+    const error = new Error('Stallion API returned an empty response.');
+    error.retryable = false;
+    throw error;
+  }
+
+  return response.jsonBody;
+}
+
+function sendProgressUpdate(current, total) {
+  try {
+    chrome.runtime.sendMessage({ action: 'updateProgress', current, total });
+  } catch (error) {
+    // ignore when popup is not open
+  }
+}
+
+function reportError(message) {
+  try {
+    chrome.runtime.sendMessage({ action: 'logError', message });
+  } catch (error) {
+    // ignore when popup is not open
+  }
+}
+
+function deepClone(value) {
+  return value ? JSON.parse(JSON.stringify(value)) : value;
+}
+
+function wait(duration) {
+  return new Promise((resolve) => setTimeout(resolve, duration));
+}
+
+function normalizeHeader(header) {
+  return header
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+}
+
+function splitCsvRow(line) {
+  const result = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+
+    if (char === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (char === ',' && !inQuotes) {
+      result.push(current);
+      current = '';
+    } else {
+      current += char;
+    }
+  }
+
+  result.push(current);
+  return result.map((value) => value.trim());
+}
+
+function parseCsv(text) {
+  if (!text || !text.trim()) {
+    return { headers: [], normalizedHeaders: [], rows: [] };
+  }
+
+  const lines = text.trim().split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length < 2) {
+    throw new Error('CSV must have a header and at least one data row.');
+  }
+
+  const rawHeaders = splitCsvRow(lines.shift());
+  const headers = rawHeaders.map((original) => ({
+    original,
+    normalized: normalizeHeader(original),
+  }));
+  const normalizedHeaders = headers.map((header) => header.normalized);
+
+  const rows = lines.map((line) => {
+    const values = splitCsvRow(line);
+    const row = {};
+    headers.forEach((header, index) => {
+      const value = (values[index] ?? '').replace(/^"|"$/g, '').trim();
+      row[header.normalized] = value;
+    });
+    return row;
+  });
+
+  return { headers, normalizedHeaders, rows };
+}
+
+function hasColumn(normalizedHeaders, candidates) {
+  return candidates.some((candidate) => normalizedHeaders.includes(candidate));
+}
+
+function getFirstAvailable(row, candidates) {
+  for (const candidate of candidates) {
+    if (typeof row[candidate] !== 'undefined' && row[candidate] !== '') {
+      return row[candidate];
+    }
+  }
+  return '';
+}
+
+function safeUpper(value) {
+  return value ? String(value).trim().toUpperCase() : '';
+}
+
+function normalizeRate(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    const percentMatch = trimmed.match(/-?\d+(\.\d+)?/);
+    if (percentMatch) {
+      const numeric = parseFloat(percentMatch[0]);
+      return trimmed.includes('%') ? numeric / 100 : numeric;
+    }
+  }
+  return 0;
+}
+
+function transformZonosRatesToTariffs(zonosRates) {
+  if (!zonosRates || typeof zonosRates !== 'object') {
+    return [];
+  }
+
+  return Object.entries(zonosRates).map(([key, rate]) => {
+    const uppercaseKey = key.toUpperCase();
+    let type = 'MFN';
+    if (uppercaseKey.includes('SECTION_301')) {
+      type = 'PUNITIVE_301';
+    } else if (uppercaseKey.includes('SECTION_232')) {
+      type = 'PUNITIVE_232';
+    }
+
+    const description = key
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, (char) => char.toUpperCase());
+
+    return {
+      code: uppercaseKey,
+      description,
+      rate: typeof rate === 'number' ? rate : parseFloat(rate) || 0,
+      type,
+    };
+  });
+}
+
+function mapStallionRowsToTariffs(rows, fallbackCode) {
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+
+  return rows.map((row, index) => {
+    const code = row?.code || row?.hts_code || fallbackCode || `ROW_${index + 1}`;
+    const description = row?.description || row?.label || `Tariff ${index + 1}`;
+    const rate = normalizeRate(row?.rate ?? row?.duty_rate ?? row?.percentage ?? row?.value);
+    const type = (row?.type || row?.category || 'MFN').toString().toUpperCase().replace(/\s+/g, '_');
+
+    return {
+      code,
+      description,
+      rate: Number.isFinite(rate) ? rate : 0,
+      type,
+    };
+  });
+}
+
+function buildCanadianTariffs(rawData) {
+  const tariffs = [];
+  const dutyRate = normalizeRate(rawData.duty_rate);
+  const taxRate = normalizeRate(rawData.tax_rate);
+
+  tariffs.push({
+    code: 'DUTY',
+    description: 'General Duty',
+    rate: Number.isFinite(dutyRate) ? dutyRate : 0,
+    type: 'MFN',
+  });
+
+  tariffs.push({
+    code: 'TAX',
+    description: 'Goods and Services Tax',
+    rate: Number.isFinite(taxRate) ? taxRate : 0,
+    type: 'TAX',
+  });
+
+  return tariffs;
+}
+
+async function fetchWithRetry(url, options, retries = 3, delay = 1000) {
+  let attempt = 0;
+  while (attempt < retries) {
+    try {
+      const response = await fetch(url, options);
+      if (response.ok || (response.status >= 400 && response.status < 500)) {
+        return response;
+      }
+      console.warn(`Attempt ${attempt + 1} failed with status ${response.status}. Retrying...`);
+    } catch (error) {
+      console.warn(`Attempt ${attempt + 1} failed with a network error. Retrying...`, error);
+    }
+
+    attempt += 1;
+    if (attempt < retries) {
+      await wait(delay);
+    }
+  }
+  throw new Error(`API request failed after ${retries} attempts.`);
+}
+
+function parseDutyRates(dutyResponse, itemValue) {
+  const rates = {};
+  const duties = dutyResponse?.data?.landedCostCalculateWorkflow?.[0]?.duties;
+  if (!duties) {
+    console.warn('Could not find duties array.', dutyResponse);
+    return rates;
+  }
+  if (duties.length === 0) {
+    rates.general_duty = 0;
+    return rates;
+  }
+
+  for (const duty of duties) {
+    let rate = 0;
+    const formula = duty.formula || '';
+    const rateMatch = formula.match(/(\d+(\.\d+)?)\s*%/);
+    if (rateMatch && rateMatch[1]) {
+      rate = parseFloat(rateMatch[1]) / 100;
+    } else if (duty.amount > 0 && parseFloat(itemValue) > 0) {
+      rate = parseFloat(duty.amount) / parseFloat(itemValue);
+    }
+
+    let key = (duty.note || 'general_duty')
+      .toLowerCase()
+      .trim()
+      .replace(/\s+/g, '_')
+      .replace(/[^a-z0-9_]/g, '');
+
+    rates[key] = (rates[key] || 0) + rate;
+  }
+
+  for (const key in rates) {
+    rates[key] = parseFloat(rates[key].toFixed(6));
+  }
+
+  return rates;
+}
+
+async function getClassificationDetails(description, destinationCountry) {
+  const query = `mutation classificationsCalculate($inputs: [ClassificationCalculateInput!]!) { classificationsCalculate(input: $inputs) { ...ClassificationResultFieldsWithAlternates } } fragment ClassificationResultFieldsWithAlternates on Classification { ...ClassificationResultFieldsBase } fragment ClassificationResultFieldsBase on Classification { id confidenceScore customsDescription hsCode { code } } `;
+  const body = {
+    operationName: 'classificationsCalculate',
+    variables: {
+      inputs: [
+        {
+          categories: [],
+          configuration: {
+            hsCodeProvided: '',
+            hsCodeProvidedTreatment: 'IGNORE',
+            shipToCountries: [destinationCountry],
+          },
+          description: '',
+          imageUrl: '',
+          material: '',
+          name: description,
+        },
+      ],
+    },
+    query,
   };
-  lastSuccessfulResult = finalJsonOutput;
-  console.log("✅ All products processed. Triggering download...");
-  const timestamp = new Date().toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-');
-  const filename = `DutyPilot_Results_${timestamp}.json`;
-  downloadJson(finalJsonOutput, filename);
-  return finalJsonOutput;
+
+  const response = await fetchWithRetry(ZONOS_API_URL + 'classificationsCalculate', {
+    method: 'POST',
+    headers: { accept: '*/*', 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    credentials: 'include',
+  });
+
+  if (!response.ok) {
+    throw new Error(`HS Code API failed: ${response.status} ${response.statusText}`);
+  }
+
+  const result = await response.json();
+  const classificationResult = result?.data?.classificationsCalculate?.[0];
+  const hsCode = classificationResult?.hsCode?.code;
+  if (!hsCode) {
+    throw new Error('Could not extract HS Code.');
+  }
+
+  return {
+    hsCode,
+    confidenceScore: classificationResult?.confidenceScore ?? null,
+    zonosDescription: classificationResult?.customsDescription || 'N/A',
+  };
+}
+
+async function getDutyRates(hsCode, originCountry, itemValue, apiEndpoint, destinationCountry) {
+  const query = `mutation calculateClassifyDuties($originParty: PartyCreateWorkflowInput!, $destinationParty: PartyCreateWorkflowInput!, $payorParty: PartyCreateWorkflowInput!, $items: [ItemCreateWorkflowInput!]!, $landedCostCalculation: LandedCostWorkFlowInput!) { landedCostCalculateWorkflow(input: $landedCostCalculation) { ...LandedCostFragment } } fragment LandedCostFragment on LandedCost { id duties { amount currencyCode formula note } } `;
+  const body = {
+    operationName: 'calculateClassifyDuties',
+    variables: {
+      destinationParty: { location: { countryCode: destinationCountry }, type: 'DESTINATION' },
+      items: [
+        {
+          amount: itemValue,
+          countryOfOrigin: originCountry,
+          currencyCode: 'USD',
+          hsCode,
+          quantity: 1,
+        },
+      ],
+      landedCostCalculation: {
+        currencyCode: 'USD',
+        endUse: 'NOT_FOR_RESALE',
+        quoteType: 'PREPAY_INVOICE',
+        tariffRate: 'ZONOS_PREFERRED',
+      },
+      originParty: { location: { countryCode: originCountry }, type: 'ORIGIN' },
+      payorParty: { location: { countryCode: originCountry }, type: 'PAYOR' },
+    },
+    query,
+  };
+
+  const response = await fetchWithRetry(ZONOS_API_URL + apiEndpoint, {
+    method: 'POST',
+    headers: { accept: '*/*', 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    credentials: 'include',
+  });
+
+  if (!response.ok) {
+    throw new Error(`Duty Calc API failed: ${response.status} ${response.statusText}`);
+  }
+
+  return await response.json();
+}
+
+async function getCookie(name, url) {
+  const cookie = await chrome.cookies.get({ url, name });
+  return cookie ? decodeURIComponent(cookie.value) : null;
+}
+
+function sendMessageToTab(tabId, message) {
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.tabs.sendMessage(tabId, message, (response) => {
+        if (chrome.runtime.lastError) {
+          const error = new Error(chrome.runtime.lastError.message);
+          error.retryable = false;
+          reject(error);
+          return;
+        }
+        resolve(response);
+      });
+    } catch (error) {
+      error.retryable = false;
+      reject(error);
+    }
+  });
 }

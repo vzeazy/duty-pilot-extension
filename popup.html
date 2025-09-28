@@ -349,13 +349,13 @@
 
     <div class="csv-section">
       <label class="label-info">CSV Data</label>
-      <div class="csv-format">
-        Format: description_for_zonos, country_of_origin, item_value_usd
+      <div id="csvFormatInfo" class="csv-format">
+        Required headers: description_for_zonos, country_of_origin, item_value_usd (first row must be headers)
       </div>
-      <textarea id="csvData" placeholder="Cotton T-Shirt, CN, 25.99&#10;Leather Jacket, IT, 299.00&#10;Running Shoes, VN, 89.50"></textarea>
+      <textarea id="csvData" placeholder="description_for_zonos,country_of_origin,item_value_usd&#10;&quot;Cotton T-Shirt&quot;,CN,25.99&#10;&quot;Leather Jacket&quot;,IT,299.00"></textarea>
     </div>
 
-    <button id="startButton" class="action-button">
+    <button id="startButton" class="action-button" data-source="zonos">
       Start Processing
     </button>
 
