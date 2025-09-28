@@ -44,6 +44,37 @@
       font-weight: 400;
     }
 
+    .site-status {
+      margin-top: 8px;
+      text-align: center;
+    }
+
+    .site-indicator {
+      display: inline-block;
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 12px;
+      font-weight: 500;
+    }
+
+    .site-indicator.supported {
+      background-color: #d4edda;
+      color: #155724;
+      border: 1px solid #c3e6cb;
+    }
+
+    .site-indicator.unsupported {
+      background-color: #f8d7da;
+      color: #721c24;
+      border: 1px solid #f5c6cb;
+    }
+
+    .site-indicator.detecting {
+      background-color: #fff3cd;
+      color: #856404;
+      border: 1px solid #ffeaa7;
+    }
+
     .form-group {
       margin-bottom: 20px;
     }
@@ -316,6 +347,9 @@
     <div class="header">
       <h1>DutyPilot</h1>
       <div class="subtitle">Duty Rate Calculator</div>
+      <div id="siteStatus" class="site-status">
+        <span id="siteIndicator" class="site-indicator">🔍 Detecting site...</span>
+      </div>
     </div>
 
     <div id="progressBanner" class="progress-banner" style="display: none;">
@@ -357,6 +391,10 @@
 
     <button id="startButton" class="action-button" data-source="zonos">
       Start Processing
+    </button>
+
+    <button id="cancelButton" class="action-button" style="background: #dc3545; display: none;">
+      Cancel Processing
     </button>
 
     <button id="downloadCsvBtn" class="action-button" style="background: #28a745; display: none;">Download Results as CSV</button>

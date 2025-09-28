@@ -7,9 +7,11 @@ const BASE_DELAY_MS = 1000;
 const JITTER_MS = 500;
 
 let lastSuccessfulResult = null;
+let isProcessingCancelled = false;
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'startProcessing') {
+    isProcessingCancelled = false; // Reset cancel flag
     const source = request.source === 'stallion' ? 'stallion' : 'zonos';
     const automationFunction = source === 'stallion' ? runStallionAutomation : runZonosAutomation;
 
@@ -18,6 +20,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       .catch((err) => sendResponse({ status: 'error', message: err.message }));
 
     return true; // asynchronous response
+  } else if (request.action === 'cancelProcessing') {
+    isProcessingCancelled = true;
+    sendResponse({ status: 'success', message: 'Processing cancelled' });
+    return false;
   }
 });
 
@@ -44,6 +50,10 @@ async function runZonosAutomation(csvData, destinationCountry, _tabId) {
   const duties = [];
 
   for (let index = 0; index < products.length; index++) {
+    if (isProcessingCancelled) {
+      throw new Error('Processing was cancelled by user');
+    }
+    
     const product = products[index];
     const description = getFirstAvailable(product, ['description_for_zonos', 'description']);
     const originCountry = safeUpper(getFirstAvailable(product, ['country_of_origin', 'origin', 'country']));
@@ -162,6 +172,10 @@ async function runStallionAutomation(csvData, destinationCountry, tabId) {
   const duties = [];
 
   for (let index = 0; index < items.length; index++) {
+    if (isProcessingCancelled) {
+      throw new Error('Processing was cancelled by user');
+    }
+    
     const item = items[index];
     const htsCodeRaw = getFirstAvailable(item, ['hts_code', 'hs_code']);
     const originCountry = safeUpper(getFirstAvailable(item, ['country_of_origin', 'origin', 'country']));
@@ -211,7 +225,7 @@ async function runStallionAutomation(csvData, destinationCountry, tabId) {
           const firstLine = lines[0] || { rows: [] };
           const description = rawData?.data?.base?.full_description || `Duty data for HTS ${htsCode}`;
           entry = {
-            hsCode,
+            hsCode: htsCode,
             originCountry,
             destinationCountry: destination,
             description,
@@ -220,7 +234,7 @@ async function runStallionAutomation(csvData, destinationCountry, tabId) {
           };
         } else if (rawData && typeof rawData.duty_rate !== 'undefined') {
           entry = {
-            hsCode,
+            hsCode: htsCode,
             originCountry,
             destinationCountry: destination,
             description: rawData.description || `Duty/Tax data for HTS ${htsCode}`,

@@ -40,26 +40,43 @@ document.addEventListener('DOMContentLoaded', () => {
   const counts = document.getElementById('progressCounts');
   const fill = document.getElementById('progressFill');
   const csvFormatInfo = document.getElementById('csvFormatInfo');
+  const siteIndicator = document.getElementById('siteIndicator');
+  const cancelButton = document.getElementById('cancelButton');
 
   let activeSource = 'zonos';
   let activeTabId = null;
+  let isProcessing = false;
 
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const url = tabs?.[0]?.url || '';
     activeTabId = tabs?.[0]?.id ?? null;
+    
     if (url.includes('ship.stallionexpress.ca')) {
       activeSource = 'stallion';
+      siteIndicator.textContent = '✅ Stallion Express (Supported)';
+      siteIndicator.className = 'site-indicator supported';
       if (csvFormatInfo) {
         csvFormatInfo.textContent = 'Required headers: hts_code, country_of_origin, destination_country (optional). First row must be headers.';
       }
       csvDataText.placeholder = 'hts_code,country_of_origin,destination_country\n8205.59.55.10,CA,US\n9503.00.00.73,CN';
-    } else {
+    } else if (url.includes('dashboard.zonos.com')) {
       activeSource = 'zonos';
+      siteIndicator.textContent = '✅ Zonos Dashboard (Supported)';
+      siteIndicator.className = 'site-indicator supported';
+      if (csvFormatInfo) {
+        csvFormatInfo.textContent = 'Required headers: description_for_zonos, country_of_origin, item_value_usd. First row must be headers.';
+      }
+      csvDataText.placeholder = 'description_for_zonos,country_of_origin,item_value_usd\n"Cotton T-Shirt",CN,25.99\n"Leather Jacket",IT,299.00';
+    } else {
+      activeSource = 'zonos'; // Default fallback
+      siteIndicator.textContent = '⚠️ Unknown Site (Limited Support)';
+      siteIndicator.className = 'site-indicator unsupported';
       if (csvFormatInfo) {
         csvFormatInfo.textContent = 'Required headers: description_for_zonos, country_of_origin, item_value_usd. First row must be headers.';
       }
       csvDataText.placeholder = 'description_for_zonos,country_of_origin,item_value_usd\n"Cotton T-Shirt",CN,25.99\n"Leather Jacket",IT,299.00';
     }
+    
     startButton.dataset.source = activeSource;
     if (activeTabId !== null) {
       startButton.dataset.tabId = String(activeTabId);
@@ -135,8 +152,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     startButton.disabled = true;
+    isProcessing = true;
     startButton.dataset.originalText = startButton.textContent;
     startButton.innerHTML = '<span class="loading"></span>Processing...';
+    startButton.style.display = 'none';
+    cancelButton.style.display = 'block';
     document.getElementById('progress').textContent = '';
     document.getElementById('progressBar').style.display = 'none';
     document.getElementById('errors').innerHTML = '';
@@ -180,8 +200,25 @@ document.addEventListener('DOMContentLoaded', () => {
           if (banner) banner.style.display = 'none';
         }
         startButton.disabled = false;
+        isProcessing = false;
+        startButton.style.display = 'block';
+        cancelButton.style.display = 'none';
         startButton.textContent = startButton.dataset.originalText || 'Start Processing';
       });
+    });
+  });
+
+  // Cancel button handler
+  cancelButton.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ action: 'cancelProcessing' }, (response) => {
+      statusDiv.textContent = '⚠️ Processing cancelled by user.';
+      if (banner) banner.style.display = 'none';
+      
+      startButton.disabled = false;
+      isProcessing = false;
+      startButton.style.display = 'block';
+      cancelButton.style.display = 'none';
+      startButton.textContent = startButton.dataset.originalText || 'Start Processing';
     });
   });
 
