@@ -48,6 +48,44 @@ document.addEventListener('DOMContentLoaded', () => {
   const zonosHeadersHint = document.getElementById('zonosHeadersHint');
 
   let activeSource = 'zonos';
+
+  // Theme management
+  const initTheme = async () => {
+    try {
+      const result = await chrome.storage.local.get(['theme']);
+      const theme = result.theme || 'light';
+      document.documentElement.setAttribute('data-theme', theme);
+      updateThemeToggle(theme);
+    } catch (error) {
+      console.error('Error loading theme:', error);
+      document.documentElement.setAttribute('data-theme', 'light');
+    }
+  };
+
+  const toggleTheme = async () => {
+    const currentTheme = document.documentElement.getAttribute('data-theme');
+    const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    
+    document.documentElement.setAttribute('data-theme', newTheme);
+    updateThemeToggle(newTheme);
+    
+    try {
+      await chrome.storage.local.set({ theme: newTheme });
+    } catch (error) {
+      console.error('Error saving theme:', error);
+    }
+  };
+
+  const updateThemeToggle = (theme) => {
+    const themeToggle = document.getElementById('themeToggle');
+    if (themeToggle) {
+      themeToggle.textContent = theme === 'dark' ? '☀️' : '🌙';
+      themeToggle.title = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+    }
+  };
+
+  // Initialize theme
+  initTheme();
   let activeTabId = null;
   let isProcessing = false;
 
@@ -86,6 +124,12 @@ document.addEventListener('DOMContentLoaded', () => {
       startButton.dataset.tabId = String(activeTabId);
     }
   });
+
+  // Theme toggle event listener
+  const themeToggle = document.getElementById('themeToggle');
+  if (themeToggle) {
+    themeToggle.addEventListener('click', toggleTheme);
+  }
 
   // Download sample CSV handler
   downloadSampleBtn.addEventListener('click', () => {
@@ -293,16 +337,16 @@ function displayResultsPreview(data) {
   const sourceLabel = data?.source ? data.source.toUpperCase() : 'UNKNOWN';
   const generatedAt = data?.generatedAt ? new Date(data.generatedAt).toLocaleString() : 'N/A';
 
-  let tableHTML = '<div style="margin-bottom: 8px; font-size: 12px; color: #4a5568;">';
+  let tableHTML = '<div class="results-header">';
   tableHTML += `<strong>Source:</strong> ${sourceLabel} &nbsp;•&nbsp; <strong>Generated:</strong> ${generatedAt}`;
   tableHTML += '</div>';
-  tableHTML += '<table style="width: 100%; border-collapse: collapse; font-size: 12px; background-color: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">';
-  tableHTML += '<thead><tr style="background-color: #667eea; color: white;"><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Description</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">HS Code</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Tariffs</th><th style="border: 1px solid #ddd; padding: 8px; text-align: left;">Status</th></tr></thead>';
+  tableHTML += '<table class="results-table">';
+  tableHTML += '<thead><tr><th>Description</th><th>HS Code</th><th>Tariffs</th><th>Status</th></tr></thead>';
   tableHTML += '<tbody>';
 
   for (const entry of duties) {
     const hasError = Boolean(entry.error);
-    const rowStyle = hasError ? 'background-color: #fff5f5;' : 'background-color: #f8f9fa;';
+    const rowClass = hasError ? 'error-row' : '';
     const tariffsPreview = Array.isArray(entry.tariffs) && entry.tariffs.length > 0
       ? entry.tariffs
           .slice(0, 3)
@@ -310,11 +354,11 @@ function displayResultsPreview(data) {
           .join(', ')
       : 'None';
 
-    tableHTML += `<tr style="${rowStyle}">`;
-    tableHTML += `<td style="border: 1px solid #ddd; padding: 8px; max-width: 150px; overflow: hidden; text-overflow: ellipsis;">${entry.description || 'N/A'}</td>`;
-    tableHTML += `<td style="border: 1px solid #ddd; padding: 8px;">${entry.hsCode || 'N/A'}</td>`;
-    tableHTML += `<td style="border: 1px solid #ddd; padding: 8px;">${tariffsPreview}</td>`;
-    tableHTML += `<td style="border: 1px solid #ddd; padding: 8px;">${hasError ? '❌ Failed' : '✅ Success'}</td>`;
+    tableHTML += `<tr class="${rowClass}">`;
+    tableHTML += `<td class="description-cell">${entry.description || 'N/A'}</td>`;
+    tableHTML += `<td>${entry.hsCode || 'N/A'}</td>`;
+    tableHTML += `<td>${tariffsPreview}</td>`;
+    tableHTML += `<td>${hasError ? '❌ Failed' : '✅ Success'}</td>`;
     tableHTML += '</tr>';
   }
 
