@@ -6,6 +6,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   const { url, payload, xsrfToken, attempt } = message;
+  let headerToken = xsrfToken || '';
+  try { headerToken = decodeURIComponent(headerToken); } catch (_) { /* keep original */ }
 
   fetch(url, {
     method: 'POST',
@@ -13,7 +15,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/plain, */*',
       'X-Requested-With': 'XMLHttpRequest',
-      'X-XSRF-TOKEN': xsrfToken || '',
+  'X-XSRF-TOKEN': headerToken,
     },
     credentials: 'include',
     body: JSON.stringify(payload),
